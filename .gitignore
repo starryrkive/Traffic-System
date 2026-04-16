@@ -6,4 +6,4 @@ __pycache__/
 private_key.pem
 
 # Mac
-.DS_Store
+.DS_Storeprivate_key.pem
