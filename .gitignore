@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# Keys (DO NOT upload private keys)
+private_key.pem
+
+# Mac
+.DS_Store
