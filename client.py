@@ -1,107 +1,106 @@
-# client.py
-
-# Simulates multiple intersections and connects to server via user-input IP
-
 import socket
 import json
+import threading
 import time
 import random
-import threading
 from crypto_utils import load_public_key, verify_signature
 
+SERVER_IP = input("Enter Server IP (default: 127.0.0.1): ") or "127.0.0.1"
 PORT = 5005
 
-# Ask for server IP at runtime
-user_ip = input("Enter Server IP (default: 127.0.0.1): ").strip()
+sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+public_key = load_public_key()
 
-if user_ip == "":
-    SERVER_IP = "127.0.0.1"
+print(f"[CLIENT] Connecting to {SERVER_IP}:{PORT}")
+
+# ---------------- HANDSHAKE ----------------
+hello_msg = json.dumps({"type": "HELLO"})
+sock.sendto(hello_msg.encode(), (SERVER_IP, PORT))
+
+data, _ = sock.recvfrom(4096)
+response = json.loads(data.decode())
+
+if response.get("type") == "ACK":
+    print(f"[CONNECTED] Server: {response['server_id']}")
 else:
-    SERVER_IP = user_ip
-
-print(f"[CLIENT] Connecting to server at {SERVER_IP}")
-print("[CLIENT] Ready. Sending traffic data...\n")
-
-# Load server public key
-server_public = load_public_key()
-
-# Intersections simulated
-INTERSECTIONS = ["A1", "B2", "C3"]
-
-packet_counter = 0
+    print("[ERROR] Handshake failed")
+    exit()
 
 
 def run_intersection(intersection_id):
-    global packet_counter
+    print(f"[INTERSECTION {intersection_id}] ACTIVE")
 
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-    print(f"[CLIENT-{intersection_id}] Started")
+    failure_count = 0
+    DISCONNECT_THRESHOLD = 3
+    connected = True
 
     while True:
-        # Generate random traffic
-        vehicle_count = random.randint(5, 100)
+        vehicle_count = random.randint(10, 80)
 
         message = {
             "intersection_id": intersection_id,
             "vehicle_count": vehicle_count
         }
 
-        # Send to server
         sock.sendto(json.dumps(message).encode(), (SERVER_IP, PORT))
 
-        print(f"[CLIENT-{intersection_id}] Sent: {vehicle_count}")
+        try:
+            sock.settimeout(2)
+            data, _ = sock.recvfrom(4096)
 
-        # Receive response
-        data, _ = sock.recvfrom(4096)
+            # ✅ Reset failures on success
+            failure_count = 0
 
-        packet = json.loads(data.decode())
+            if not connected:
+                print(f"[RECONNECTED] {intersection_id} back online")
+                connected = True
 
-        decision = packet["data"]
-        signature = bytes.fromhex(packet["signature"])
+            response = json.loads(data.decode())
+            received_data = response["data"]
+            received_signature = bytes.fromhex(response["signature"])
 
-        # Deterministic JSON for verification
-        decision_bytes = json.dumps(
-            decision,
-            sort_keys=True,
-            separators=(',', ':')
-        ).encode()
+            data_bytes = json.dumps(
+                received_data,
+                sort_keys=True,
+                separators=(',', ':')
+            ).encode('utf-8')
 
-        # Verify signature
-        valid = verify_signature(server_public, decision_bytes, signature)
-
-        if valid:
-            packet_counter += 1
-
-            print("\n========== PACKET ==========")
-            print(f"Packet Number   : {packet_counter}")
-            print(f"Intersection ID : {decision['intersection_id']}")
-            print(f"Vehicle Count   : {vehicle_count}")
-            print(f"Signal Status   : {decision['signal']}")
-            print(f"Duration        : {decision['duration']} sec")
-            print(f"Traffic Status  : {decision['reason']}")
-
-            if decision["signal"] == "GREEN":
-                print("Suggestion      : Increase GREEN signal duration")
+            if verify_signature(public_key, data_bytes, received_signature):
+                print(f"""
+[TRAFFIC UPDATE]
+ Intersection : {received_data['intersection_id']}
+ Vehicles     : {vehicle_count}
+ Signal       : {received_data['signal']}
+ Duration     : {received_data['duration']} sec
+ Reason       : {received_data['reason']}
+ Server       : {received_data['server_id']}
+""")
             else:
-                print("Suggestion      : Maintain RED / low traffic")
+                print(f"[SECURITY ALERT] Invalid signature!")
 
-            print("============================\n")
+        except socket.timeout:
+            failure_count += 1
 
-        else:
-            print(f"[WARNING-{intersection_id}] Invalid signature!")
+            print(f"[TIMEOUT] {intersection_id} ({failure_count})")
 
-        time.sleep(random.randint(2, 4))
+            if failure_count >= DISCONNECT_THRESHOLD and connected:
+                print(f"""
+[DISCONNECTED]
+ Intersection : {intersection_id}
+ Reason       : Server not responding
+""")
+                connected = False
+
+        time.sleep(2)
 
 
-# Start threads
-if __name__ == "__main__":
-    threads = []
+# ---------------- MULTI-THREAD ----------------
+threads = []
 
-    for intersection in INTERSECTIONS:
-        t = threading.Thread(target=run_intersection, args=(intersection,))
-        t.start()
-        threads.append(t)
+for i in ["A1", "B2", "C3"]:
+    t = threading.Thread(target=run_intersection, args=(i,))
+    t.start()
+    threads.append(t)
 
-    for t in threads:
-        t.join()
+for t in threads:
+    t.join()
