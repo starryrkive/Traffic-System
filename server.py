@@ -1,66 +1,127 @@
-# server.py
-
-# This server:
-# 1. Receives traffic data from multiple clients via UDP
-# 2. Analyzes congestion
-# 3. Sends back signal decisions
-# 4. Signs responses using RSA private key
-
 import socket
 import json
+import time
+import threading
 from congestion import analyze_traffic
 from crypto_utils import load_private_key, sign_data
 
 UDP_PORT = 5005
+SERVER_ID = "TRAFFIC-SERVER-1"
 
-# Load server private key (used for signing)
 private_key = load_private_key()
 
-# Create UDP socket
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-
-# Bind server to port
 sock.bind(("0.0.0.0", UDP_PORT))
 
-print("[SERVER] Multi-intersection server running...")
+print(f"[BOOT] {SERVER_ID} running on port {UDP_PORT}")
+
+# 🔴 Track clients
+clients_last_seen = {}     # addr -> last timestamp
+clients_active = {}        # addr -> True/False
+
+DISCONNECT_TIMEOUT = 5     # seconds
+
+
+# 🔁 Background thread to detect disconnects
+def monitor_clients():
+    while True:
+        current_time = time.time()
+
+        for addr in list(clients_last_seen.keys()):
+            last_seen = clients_last_seen[addr]
+
+            # If timeout exceeded
+            if current_time - last_seen > DISCONNECT_TIMEOUT:
+                if clients_active.get(addr, True):
+                    print(f"""
+[CLIENT DISCONNECTED]
+ Client : {addr[0]}:{addr[1]}
+ Reason : No data received for {DISCONNECT_TIMEOUT} sec
+""")
+                    clients_active[addr] = False
+
+        time.sleep(1)
+
+
+# Start monitoring thread
+threading.Thread(target=monitor_clients, daemon=True).start()
+
 
 while True:
-    # Receive data from client
     data, addr = sock.recvfrom(4096)
+    client_ip, client_port = addr
 
-    message = json.loads(data.decode())
+    try:
+        message = json.loads(data.decode())
 
-    intersection_id = message["intersection_id"]
-    vehicle_count = message["vehicle_count"]
+        # 🔹 Update heartbeat
+        clients_last_seen[addr] = time.time()
 
-    print(f"[SERVER] {intersection_id} | Vehicles: {vehicle_count}")
+        # 🔹 If client was previously disconnected → mark reconnected
+        if not clients_active.get(addr, True):
+            print(f"""
+[CLIENT RECONNECTED]
+ Client : {client_ip}:{client_port}
+""")
+            clients_active[addr] = True
 
-    # Get traffic decision
-    decision = analyze_traffic(vehicle_count)
+        # ---------------- HANDSHAKE ----------------
+        if message.get("type") == "HELLO":
+            print(f"[HANDSHAKE] Client connected → {client_ip}:{client_port}")
 
-    # Build complete response FIRST (important for signing consistency)
-    decision_full = {
-        "intersection_id": intersection_id,
-        "signal": decision["signal"],
-        "duration": decision["duration"],
-        "reason": decision["reason"]
-    }
+            clients_active[addr] = True
 
-    # Convert to deterministic JSON (critical for signature match)
-    decision_bytes = json.dumps(
-        decision_full,
-        sort_keys=True,
-        separators=(',', ':')
-    ).encode()
+            ack = json.dumps({
+                "type": "ACK",
+                "server_id": SERVER_ID
+            })
 
-    # Sign the message
-    signature = sign_data(private_key, decision_bytes)
+            sock.sendto(ack.encode(), addr)
+            continue
 
-    # Create final packet
-    packet = json.dumps({
-        "data": decision_full,
-        "signature": signature.hex()
-    })
+        # ---------------- TRAFFIC DATA ----------------
+        intersection_id = message["intersection_id"]
+        vehicle_count = message["vehicle_count"]
 
-    # Send response back to client
-    sock.sendto(packet.encode(), addr)
+        print(f"""
+[REQUEST RECEIVED]
+ From        : {client_ip}:{client_port}
+ Intersection: {intersection_id}
+ Vehicles    : {vehicle_count}
+""")
+
+        decision = analyze_traffic(vehicle_count)
+
+        decision_full = {
+            "server_id": SERVER_ID,
+            "intersection_id": intersection_id,
+            "signal": decision["signal"],
+            "duration": decision["duration"],
+            "reason": decision["reason"]
+        }
+
+        decision_bytes = json.dumps(
+            decision_full,
+            sort_keys=True,
+            separators=(',', ':')
+        ).encode('utf-8')
+
+        signature = sign_data(private_key, decision_bytes)
+
+        packet = json.dumps({
+            "data": decision_full,
+            "signature": signature.hex()
+        })
+
+        print(f"""
+[RESPONSE SENT]
+ To          : {client_ip}:{client_port}
+ Signal      : {decision_full['signal']}
+ Duration    : {decision_full['duration']}
+ Reason      : {decision_full['reason']}
+""")
+
+        sock.sendto(packet.encode(), addr)
+
+    except Exception as e:
+        print("[SERVER ERROR]", e)
